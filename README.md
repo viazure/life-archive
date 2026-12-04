@@ -226,6 +226,10 @@ python scripts/export_activities.py
 
 不会产生新提交。
 
+### Last.fm 报错怎么看？
+
+Last.fm 对所有 API 错误都返回 HTTP 403，真正的原因在响应体的 `error` 字段，脚本会把它打印出来，例如 `Last.fm API error 33: ...`。遇到 key 无效（10）、key 被停用（26）、账号无权调用（33）这类重试也没用的错误时，脚本只输出一条 `::warning::` 并正常退出，不会覆盖已有的 `data/lastfm/`，所以不会让整个定时任务变红。不再需要 Last.fm 时，删掉 `LASTFM_API_KEY` 或 `LASTFM_USER` 即可，脚本会直接跳过。其他错误（例如限流 29）仍会让任务失败。
+
 ### 佳明健康数据如何补洞？
 
 近 90 天里还没有健康指标的日期会继续补，同时重拉最近 14 天。
