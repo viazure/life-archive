@@ -28,6 +28,9 @@
 | `data/listenbrainz/listens.json` | ListenBrainz 收听记录 |
 | `data/listenbrainz/top.json` | ListenBrainz 各时段艺人、专辑组、曲目排行 |
 | `data/listenbrainz/feedback.json` | ListenBrainz 喜欢 / 不喜欢反馈 |
+| `data/listenbrainz/loved.json` | ListenBrainz 红心歌曲（由 feedback 与 listens 合成） |
+| `data/listenbrainz/compat/top.json` | 与 `data/lastfm/top.json` 同名同结构的排行，六个时段齐全（由 listens 统计） |
+| `data/listenbrainz/compat/loved.json` | 与 `data/lastfm/loved.json` 同名同结构的红心歌曲 |
 | `data/listenbrainz/listening-activity.json` | ListenBrainz 按年听歌量 |
 
 ## 听歌双源
@@ -35,7 +38,8 @@
 | 用途 | 用哪份 |
 |---|---|
 | 听了什么、何时听 | `data/listenbrainz/listens.json` |
-| 红心、时段榜（现有展示） | `data/lastfm/loved.json`、`top.json` |
+| 红心 | `data/listenbrainz/loved.json`；要与 Last.fm 同结构读 `data/listenbrainz/compat/loved.json`（`data/lastfm/loved.json` 保留为历史备份） |
+| 时段榜 | `data/lastfm/top.json`；不依赖 Last.fm 时读 `data/listenbrainz/compat/top.json`（同名同结构），对照见「Last.fm → ListenBrainz 对照」 |
 | 封面 | 先 Last.fm `image`；没有则用 ListenBrainz 的 Cover Art Archive 字段（见下） |
 
 封面回退：取 listen 的 `track_metadata.mbid_mapping.caa_release_mbid`，拼
@@ -43,6 +47,87 @@
 `https://coverartarchive.org/release/{caa_release_mbid}/front-250`
 
 需要更大图可用 `front-500`。没有 `caa_release_mbid` 时用占位图。
+
+## Last.fm → ListenBrainz 对照
+
+Last.fm 的 API 要求 key 所属账号为 Pro，未开通时返回 error 33，Last.fm 抓取已不可用。下游改读 ListenBrainz 时按下表映射。
+
+### 最省事的做法：读 `compat/` 目录
+
+`data/listenbrainz/compat/` 里的文件与 `data/lastfm/` 同名、同结构。消费方把读取目录从 `data/lastfm` 换成 `data/listenbrainz/compat`，字段不用改。两个目录各自生成，互不依赖，读哪一个由消费方决定。
+
+| 读取 | Last.fm 目录 | ListenBrainz 目录 | 结构 |
+|---|---|---|---|
+| 排行 | `data/lastfm/top.json` | `data/listenbrainz/compat/top.json` | 相同 |
+| 红心 | `data/lastfm/loved.json` | `data/listenbrainz/compat/loved.json` | 相同，多几个字段 |
+| 听歌记录 | `data/lastfm/scrobbles.json` | `data/listenbrainz/listens.json` | 不同，见下 |
+
+`compat/top.json` 与 Last.fm 的差别：
+
+- 时段、类型同 Last.fm：`overall`、`7day`、`1month`、`3month`、`6month`、`12month`；`artists`、`albums`、`tracks`。ListenBrainz 自己的统计接口没有 `3month` / `6month`，所以六个时段都由脚本从 `listens.json` 统计，窗口含义一致：截至同步时刻往前 7 / 30 / 90 / 180 / 365 天，`overall` 为全部。
+- 条目字段同 Last.fm：`name`、`artist`（`name`、`mbid`、`url`）、`mbid`、`playcount`（字符串）、`image`、`url`、`@attr.rank`。`url` 是 MusicBrainz 地址，没有 MBID 时为空字符串。
+- `image` 是 Last.fm 风格的数组，只有一项 `{"size": "extralarge", "#text": "<Cover Art Archive 地址>"}`，没有封面时是空数组，由消费方走自己的占位图。`artists` 没有图片，`image` 恒为空数组。
+- 没有 `duration` 等 Last.fm 独有的字段。
+- 次数来自 ListenBrainz 的收听记录，与 Last.fm 历史上的播放次数不会完全相同。
+- 每类最多 50 条，数组顺序即名次。
+
+`compat/loved.json` 在 ListenBrainz 的 `loved.json` 基础上多了 `image`（同上）和 `url`（MusicBrainz recording 地址），其余字段见下文。没有匹配到曲名的条目 `name` 为空字符串。
+
+听歌记录的字段对应：
+
+| Last.fm `scrobbles.json` 条目 | `listens.json` 条目 |
+|---|---|
+| `name` | `track_metadata.track_name` |
+| `artist["#text"]` | `track_metadata.artist_name` |
+| `album["#text"]` | `track_metadata.release_name` |
+| `date.uts`（字符串） | `listened_at`（数字，Unix 秒） |
+| `image` | 用 `track_metadata.mbid_mapping.caa_release_mbid` 拼 Cover Art Archive 地址 |
+
+### 红心字段（`data/listenbrainz/loved.json`）
+
+| Last.fm `loved.json` | ListenBrainz `loved.json` |
+|---|---|
+| `name` | `name` |
+| `artist.name` | `artist.name` |
+| `date.uts` | `date.uts`（字符串，Unix 秒；是红心时间，不是听歌时间） |
+| `mbid` | `mbid`（recording MBID） |
+| `image` | 无图片地址；用 `caa_release_mbid` 拼 Cover Art Archive 地址（见上文封面回退），没有时为空字符串 |
+| 无 | `album`、`msid`、`caa_release_mbid`、`caa_id` |
+
+### 排行：ListenBrainz 原生 `top.json` 的对应关系
+
+下面三张表只在直接读 `data/listenbrainz/top.json`（接口原样）时需要。读 `compat/top.json` 不需要映射。
+
+类型：
+
+| Last.fm `top.json` | ListenBrainz `top.json` |
+|---|---|
+| `artists` | `artists` |
+| `albums` | `release_groups` |
+| `tracks` | `recordings` |
+
+时段：
+
+| Last.fm | ListenBrainz |
+|---|---|
+| `overall` | `all_time` |
+| `7day` | `week` |
+| `1month` | `month` |
+| `12month` | `year` |
+| `3month` | 无对应时段，原生 `top.json` 里没有，读 `compat/top.json` |
+| `6month` | 无对应时段，原生 `top.json` 里没有，读 `compat/top.json` |
+
+原生 `top.json` 里缺 `3month` 与 `6month`，这两个时段只能读 `compat/top.json`。原生的 `week`、`month`、`year` 是 ListenBrainz 自己的统计窗口，不保证与 Last.fm 的滚动窗口一致；需要同口径时用 `compat/top.json`。ListenBrainz 另有 `this_week`、`this_month`、`this_year`（按自然周 / 月 / 年），Last.fm 没有对应项。
+
+字段（排行条目里的次数，Last.fm 是 `playcount`，ListenBrainz 是 `listen_count`；顺序即名次，没有 `@attr.rank`）：
+
+| Last.fm | ListenBrainz |
+|---|---|
+| 艺人 `name` | `artist_name` |
+| 专辑 `name` | `release_group_name` |
+| 歌曲 `name` | `track_name` |
+| `playcount` | `listen_count` |
+| `image` | 用 `caa_release_mbid` 拼 Cover Art Archive 地址 |
 
 佳明活动和每日健康大约 00:00 UTC 更新，书架和听歌大约 01:00 UTC 更新。当天没有新数据时仓库不会产生新提交。
 
@@ -297,6 +382,50 @@
 
 每个时段的值是一个数组，元素是 ListenBrainz stats 返回的对象。某时段接口不可用时该数组为空。
 
+### `data/listenbrainz/compat/top.json`
+
+```json
+{
+  "source": "listenbrainz.compat.top",
+  "user": "用户名",
+  "windows_days": {
+    "7day": 7, "1month": 30, "3month": 90,
+    "6month": 180, "12month": 365, "overall": null
+  },
+  "artists": {},
+  "albums": {},
+  "tracks": {}
+}
+```
+
+结构与 `data/lastfm/top.json` 相同，详见上文「最省事的做法」。每个时段的值是数组，元素示例：
+
+```json
+{
+  "@attr": { "rank": "1" },
+  "artist": { "mbid": "…", "name": "艺人", "url": "https://musicbrainz.org/artist/…" },
+  "image": [{ "size": "extralarge", "#text": "https://coverartarchive.org/release/…/front-250" }],
+  "mbid": "…",
+  "name": "歌名",
+  "playcount": "12",
+  "url": "https://musicbrainz.org/recording/…"
+}
+```
+
+统计规则：按 `listens.json` 的 `listened_at` 落在窗口内的收听记录计数，`playcount` 降序，次数相同时按艺人、名称排序。艺人按第一个艺人 MBID 合并（没有 MBID 的按艺人名）；专辑按 release group MBID 合并（没有时按专辑名加艺人名）；歌曲按 recording MBID 合并（没有时按歌名加艺人名）。没有 MBID 映射的收听记录仍会计入，只是 `mbid`、`url`、`image` 为空。名称取该组里最近一次收听的写法。
+
+### `data/listenbrainz/compat/loved.json`
+
+```json
+{
+  "source": "listenbrainz.compat.loved",
+  "user": "用户名",
+  "items": []
+}
+```
+
+结构与 `data/lastfm/loved.json` 相同。每项在 `data/listenbrainz/loved.json` 的字段之外加 `image`（Last.fm 风格数组，无封面时为空数组）和 `url`（MusicBrainz recording 地址，没有 MBID 时为空字符串）。
+
 ### `data/listenbrainz/feedback.json`
 
 ```json
@@ -308,6 +437,20 @@
 ```
 
 `items` 的每个元素是一条反馈。`score` 为 `1` 表示喜欢，为 `-1` 表示不喜欢。时间在 `created`，是 Unix 秒。曲目标识在 `recording_mbid` 或 `recording_msid`。
+
+### `data/listenbrainz/loved.json`
+
+```json
+{
+  "source": "listenbrainz.loved",
+  "user": "用户名",
+  "items": []
+}
+```
+
+`items` 的每个元素是一首红心歌曲：`name`（歌名）、`artist.name`（艺人名）、`album`（专辑名）、`mbid`（recording MBID）、`msid`（recording MSID）、`date.uts`（红心时间，Unix 秒字符串）。封面线索 `caa_release_mbid`、`caa_id` 取自对应收听记录的 `mbid_mapping`，没有时分别为空字符串和 `null`。按 `date.uts` 数值升序，同一时间按艺人、歌名排序。
+
+数据由 `feedback.json` 里 `score` 为 `1` 的条目生成。`feedback.json` 本身不带歌名，脚本按 `recording_mbid` 去 `listens.json` 反查（先 `mbid_mapping.recording_mbid`，再 `additional_info.recording_mbid`）。没有 MBID 时按 `recording_msid` 兜底。没有匹配到的条目仍保留，此时 `name`、`artist.name`、`album` 为空字符串，读取方需要自行处理空值。
 
 ### `data/listenbrainz/listening-activity.json`
 

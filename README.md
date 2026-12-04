@@ -82,7 +82,7 @@ Secrets / Variables 配在私有仓，不要写进本仓。
 |---|---|---|
 | NeoDB | `NEODB_TOKEN` | `data/neodb/shelf.json` |
 | Last.fm | `LASTFM_API_KEY`、`LASTFM_USER` | `data/lastfm/scrobbles.json`、`top.json`、`loved.json` |
-| ListenBrainz | `LISTENBRAINZ_USER` | `data/listenbrainz/listens.json`、`top.json`、`feedback.json`、`listening-activity.json` |
+| ListenBrainz | `LISTENBRAINZ_USER` | `data/listenbrainz/listens.json`、`top.json`、`feedback.json`、`listening-activity.json`、`loved.json`、`compat/top.json`、`compat/loved.json` |
 | 佳明中国 | `GARMIN_SECRET_STRING_CN` | `data/workouts/fit/`、`data/workouts/activities.json`、`data/workouts/splits/`、`data/health/daily.json` |
 | 本地 TCX / GPX | 无 | `data/workouts/tcx/`、`data/workouts/gpx/`、`data/workouts/activities.json` |
 
@@ -140,7 +140,7 @@ python scripts/listenbrainz.py
 |---|---|
 | `scripts/neodb.py` | 同步书架 |
 | `scripts/lastfm.py` | 可用 `--only scrobbles`、`top` 或 `loved` 限定内容 |
-| `scripts/listenbrainz.py` | 可用 `--only listens`、`top`、`feedback` 或 `activity` 限定内容 |
+| `scripts/listenbrainz.py` | 可用 `--only listens`、`top`、`feedback`、`activity`、`compat-top` 或 `loved` 限定内容；`--self-check` 离线自检 |
 | `vendor/run_page/garmin_sync.py` | 使用 `--is-cn --fit` 从佳明中国下载 FIT |
 | `scripts/export_activities.py` | 从 FIT / 缓存写出 `activities.json` 和脱敏的 `activities.redacted.json` |
 | `vendor/run_page/gen_splits.py` | 从 FIT 生成 `data/workouts/splits/{run_id}.json`（无坐标、无逐秒序列） |
@@ -189,7 +189,7 @@ python scripts/export_activities.py
 1. `git pull` 即可拿到更新。
 2. 只读 `data/`，忽略 `.cache/`。
 3. 路径与字段约定见 [CONSUME.md](CONSUME.md)。完整摘要在 `activities.json`（可含轨迹与地址）；需要公开或分享时用脱敏的 `activities.redacted.json`。轨迹原件在 `fit/` / `tcx/` / `gpx/`。
-4. 听歌有两份源：时间线用 ListenBrainz，红心与时段榜用 Last.fm；封面回退规则见 CONSUME.md。
+4. 听歌有两份源，目录各自生成、互不依赖，读哪个由消费方决定：`data/lastfm/` 与 `data/listenbrainz/compat/` 里的 `top.json`、`loved.json` 同名同结构，换目录即可切换；听歌记录读 `data/listenbrainz/listens.json`。差异与封面回退规则见 CONSUME.md。
 
 | 想看什么 | 读哪里 |
 |---|---|
@@ -198,7 +198,8 @@ python scripts/export_activities.py
 | 脱敏运动摘要（无轨迹、无地址，便于公开消费） | `data/workouts/activities.redacted.json` |
 | 书架标记 | `data/neodb/shelf.json` |
 | 听歌时间线 | `data/listenbrainz/listens.json` |
-| 红心 / 时段榜 | `data/lastfm/loved.json`、`top.json` |
+| 红心 | `data/lastfm/loved.json` 或 `data/listenbrainz/compat/loved.json`（同结构） |
+| 时段榜 | `data/lastfm/top.json` 或 `data/listenbrainz/compat/top.json`（同结构） |
 
 ## 附录 / FAQ
 
