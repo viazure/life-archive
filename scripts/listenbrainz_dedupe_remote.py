@@ -216,7 +216,13 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(
             "plan already exists; choose a new --plan path so a reviewed plan is never overwritten"
         )
-    plan = build_plan(user, args.api)
+    try:
+        plan = build_plan(user, args.api)
+    except (urllib.error.URLError, ValueError) as exc:
+        raise SystemExit(
+            f"could not read the listen history: {exc}\n"
+            "No plan was written and nothing was deleted. Try again in a few minutes."
+        ) from exc
     plan_path.parent.mkdir(parents=True, exist_ok=True)
     plan_path.write_text(
         json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
