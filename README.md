@@ -140,7 +140,8 @@ python scripts/listenbrainz.py
 |---|---|
 | `scripts/neodb.py` | 同步书架 |
 | `scripts/lastfm.py` | 可用 `--only scrobbles`、`top` 或 `loved` 限定内容 |
-| `scripts/listenbrainz.py` | 可用 `--only listens`、`top`、`feedback`、`activity`、`compat-top` 或 `loved` 限定内容；`--self-check` 离线自检 |
+| `scripts/listenbrainz.py` | 可用 `--only listens`、`top`、`feedback`、`activity`、`compat-top` 或 `loved` 限定内容；每次同步都会去掉 `listens.json` 里的重复播放；`--self-check` 离线自检 |
+| `scripts/listenbrainz_dedupe_remote.py` | 在 listenbrainz.org 上删除重复播放（不可逆，需要个人 token）。默认只生成计划文件，`--execute` 才删除，见下方说明 |
 | `vendor/run_page/garmin_sync.py` | 使用 `--is-cn --fit` 从佳明中国下载 FIT |
 | `scripts/export_activities.py` | 从 FIT / 缓存写出 `activities.json` 和脱敏的 `activities.redacted.json` |
 | `vendor/run_page/gen_splits.py` | 从 FIT 生成 `data/workouts/splits/{run_id}.json`（无坐标、无逐秒序列） |
@@ -229,6 +230,16 @@ python scripts/export_activities.py
 ### Last.fm 报错怎么看？
 
 Last.fm 对所有 API 错误都返回 HTTP 403，真正的原因在响应体的 `error` 字段，脚本会把它打印出来，例如 `Last.fm API error 33: ...`。遇到 key 无效（10）、key 被停用（26）、账号无权调用（33）这类重试也没用的错误时，脚本只输出一条 `::warning::` 并正常退出，不会覆盖已有的 `data/lastfm/`，所以不会让整个定时任务变红。不再需要 Last.fm 时，删掉 `LASTFM_API_KEY` 或 `LASTFM_USER` 即可，脚本会直接跳过。其他错误（例如限流 29）仍会让任务失败。
+
+### ListenBrainz 官网统计比档案多，为什么？
+
+官网统计计入了同一次播放的重复记录（实时客户端和 Last.fm 导入器各记一次），档案 `listens.json` 每次同步都会去重，所以档案的次数更接近真实。要让官网也去掉重复，需要在本地运行远端脚本（不可逆，只需一次）：
+
+```console
+python scripts/listenbrainz_dedupe_remote.py --plan <仓库外的路径>\plan.json
+```
+
+这一步只读取公开的收听记录并写出计划，不删任何东西。检查计划后，设置 `LISTENBRAINZ_TOKEN`（自己的 ListenBrainz token）再加 `--execute`，输入提示的 `DELETE <数量>` 确认，才会删除。计划文件里保存了每条被删记录的完整原文，可当作备份；它含有听歌记录，不要放进仓库。
 
 ### 佳明健康数据如何补洞？
 

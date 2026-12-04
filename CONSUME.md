@@ -364,6 +364,8 @@ Last.fm 的 API 要求 key 所属账号为 Pro，未开通时返回 error 33，L
 
 `items` 的每个元素是一条收听记录。时间在 `listened_at`，是 Unix 秒。艺人名在 `track_metadata.artist_name`，歌名在 `track_metadata.track_name`。专辑封面相关字段在 `track_metadata.mbid_mapping`：`caa_release_mbid`、`caa_id`。
 
+**已去重**：同一次播放若被实时客户端（如 Navidrome）和 ListenBrainz 的 Last.fm 导入器各记了一次，档案里只留一条，优先留实时客户端那条（`additional_info.submission_client` 可看来源）。两条记录的时间相差不超过 2 秒，且录音 MBID 相同或歌名相同即视为同一次播放。同一秒内的不同歌曲都保留。ListenBrainz 官网上的统计仍会计入重复，与档案不一致属正常，以档案为准。
+
 ### `data/listenbrainz/top.json`
 
 ```json
