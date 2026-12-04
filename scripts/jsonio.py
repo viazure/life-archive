@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -134,11 +135,36 @@ def _curl_json(url: str, headers: dict) -> dict:
     body, _, status_raw = proc.stdout.rpartition(b"\n")
     status = int(status_raw or "0")
     if status >= 400:
-        raise urllib.error.HTTPError(url, status, f"HTTP {status}", hdrs=None, fp=None)
+        raise http_error(url, status, body)
     return json.loads(body.decode("utf-8"))
 
 
+def http_error(url: str, status: int, body: bytes) -> urllib.error.HTTPError:
+    """HTTPError whose response body stays readable via .read()."""
+    return urllib.error.HTTPError(
+        url, status, f"HTTP {status}", hdrs=None, fp=io.BytesIO(body or b"")
+    )
+
+
+def is_retryable(status: int) -> bool:
+    """Client errors will not change on retry, except timeouts and rate limits."""
+    return status >= 500 or status in (408, 425, 429)
+
+
+def error_body_json(exc: urllib.error.HTTPError):
+    """Parsed JSON body of an HTTPError, or None when it is empty or not JSON."""
+    try:
+        return json.loads(exc.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def get_json(url: str, headers: dict | None = None) -> dict:
+    """GET JSON with retries. Non-retryable HTTP errors raise HTTPError at once.
+
+    The response body stays readable (see error_body_json) because some APIs,
+    such as Last.fm, report the real reason there and always answer 403.
+    """
     headers = _request_headers(headers)
     req = urllib.request.Request(url, headers=headers)
     target = request_target(url)
@@ -147,10 +173,19 @@ def get_json(url: str, headers: dict | None = None) -> dict:
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
                 return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            error = http_error(url, exc.code, exc.read())
+            if not is_retryable(exc.code):
+                raise error from None
+            last_error = error
         except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
             last_error = exc
         try:
             return _curl_json(url, headers)
+        except urllib.error.HTTPError as exc:
+            if not is_retryable(exc.code):
+                raise
+            last_error = exc
         except (
             urllib.error.URLError,
             TimeoutError,
@@ -201,6 +236,17 @@ def self_check() -> None:
     )
     if leaked != "ws.audioscrobbler.com/2.0/":
         raise SystemExit(f"request target leaked query: {leaked}")
+    refused = http_error("https://x/?api_key=secret", 403, b'{"error": 33}')
+    if error_body_json(refused) != {"error": 33}:
+        raise SystemExit("http error body should stay readable")
+    if error_body_json(http_error("https://x/", 403, b"not json")) is not None:
+        raise SystemExit("non-json error body should parse to None")
+    if "secret" in str(refused):
+        raise SystemExit("http error text leaked the url")
+    if is_retryable(403) or is_retryable(404) or not is_retryable(429):
+        raise SystemExit("retry policy: 4xx stop, 429 retries")
+    if not is_retryable(503) or not is_retryable(408):
+        raise SystemExit("retry policy: 5xx and 408 retry")
     print(f"data root: {ROOT}")
     print("self-check ok")
 

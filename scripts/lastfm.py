@@ -6,6 +6,11 @@ missing, the script skips and exits 0. Now-playing rows and tracks without a
 timestamp are dropped. Track/artist/album payloads are stored as returned by
 Last.fm (including #text nodes).
 
+Last.fm answers every API error with HTTP 403 and puts the reason in the JSON
+body. An unrecoverable one (invalid or suspended key, or an operation the
+account may not use, error 33) logs a warning, exits 0, and leaves data/lastfm
+as it is. Other API errors still fail the run.
+
 By default every section runs. Pass --only to limit the work:
 
   python scripts/lastfm.py --only scrobbles
@@ -26,6 +31,7 @@ from jsonio import (
     DATA,
     archive_envelope,
     dump,
+    error_body_json,
     get_json,
     load_list,
     log,
@@ -45,11 +51,45 @@ TOP_KINDS = (
 )
 
 
+# Errors that retrying cannot fix: invalid key (10), suspended key (26), and
+# operation refused for this account, e.g. a Pro-only API (33).
+PERMANENT_ERRORS = frozenset({10, 26, 33})
+
+
+class LastfmApiError(Exception):
+    """Last.fm answers every API error with HTTP 403; the reason is in the body."""
+
+    def __init__(self, code: int, message: str):
+        super().__init__(f"Last.fm API error {code}: {message}")
+        self.code = code
+        self.message = message
+
+
+def api_error(body) -> LastfmApiError | None:
+    if not isinstance(body, dict) or "error" not in body:
+        return None
+    try:
+        code = int(body["error"])
+    except (TypeError, ValueError):
+        return None
+    return LastfmApiError(code, text(body.get("message")))
+
+
 def lastfm_call(api_key: str, method: str, **params) -> dict:
     query = urllib.parse.urlencode(
         {"method": method, "api_key": api_key, "format": "json", **params}
     )
-    return get_json(f"https://ws.audioscrobbler.com/2.0/?{query}")
+    try:
+        payload = get_json(f"https://ws.audioscrobbler.com/2.0/?{query}")
+    except urllib.error.HTTPError as exc:
+        error = api_error(error_body_json(exc))
+        if error:
+            raise error from None
+        raise
+    error = api_error(payload)
+    if error:
+        raise error
+    return payload
 
 
 def as_list(value) -> list:
@@ -256,6 +296,16 @@ def self_check() -> None:
     }
     if scrobble_uts(playing) is not None:
         raise SystemExit("nowplaying was kept")
+    refused = api_error({"error": 33, "message": "Pro required"})
+    if refused is None or refused.code != 33 or refused.code not in PERMANENT_ERRORS:
+        raise SystemExit("error 33 should be a permanent API error")
+    if "Pro required" not in str(refused):
+        raise SystemExit("api error message lost")
+    limited = api_error({"error": "29", "message": "rate"})
+    if limited is None or limited.code in PERMANENT_ERRORS:
+        raise SystemExit("rate limit must stay a failure")
+    if api_error({"recenttracks": {}}) is not None or api_error([]) is not None:
+        raise SystemExit("success payload misread as an error")
     print("self-check ok")
 
 
@@ -296,6 +346,20 @@ def main(argv: list[str] | None = None) -> None:
             fetch_tops(api_key, user)
         if "loved" in sections:
             fetch_loved(api_key, user)
+    except LastfmApiError as exc:
+        if exc.code in PERMANENT_ERRORS:
+            # Not retryable and not something this run can fix: warn instead of
+            # failing so CI stays green. Archives already on disk are untouched,
+            # because each section only writes after all its calls succeed.
+            reason = " ".join(str(exc).split())
+            log(f"lastfm skipped: {reason}")
+            print(
+                f"::warning title=Last.fm skipped::{reason}. "
+                "Existing data/lastfm kept. Unset LASTFM_API_KEY to silence.",
+                flush=True,
+            )
+            return
+        raise SystemExit(f"lastfm: {exc}") from exc
     except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError) as exc:
         raise SystemExit(f"lastfm: {exc}") from exc
 
