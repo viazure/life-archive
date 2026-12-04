@@ -5,6 +5,12 @@ No token is required. Set LISTENBRAINZ_USER to the account name. When it is
 missing, the script skips and exits 0. A missing user (HTTP 404) skips too.
 Payloads are stored near-raw as returned by ListenBrainz.
 
+listens.json is de-duplicated on every run. One play recorded twice (a live
+scrobbler plus the Last.fm importer, a second apart) is kept once, preferring
+the live copy. Two different tracks in the same second are both kept. See
+dedupe_listens(). Removing duplicates on listenbrainz.org itself is a
+separate, explicit step: scripts/listenbrainz_dedupe_remote.py.
+
 By default every section runs. Pass --only to limit the work:
 
   python scripts/listenbrainz.py --only listens
@@ -27,7 +33,9 @@ are counted from listens.json. loved is last in the default order. Use
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -88,17 +96,16 @@ def listen_key(row: dict) -> tuple:
     )
 
 
-def fetch_listens(user: str) -> None:
-    path = DATA / "listenbrainz" / "listens.json"
-    existing = load_list(path)
-    watermark = max((int(row.get("listened_at") or 0) for row in existing), default=0)
-    if existing:
-        log(
-            f"listenbrainz listens incremental, {len(existing)} stored, after {ymd(watermark)}"
-        )
-    else:
-        log("listenbrainz listens full history")
+def fetch_listen_pages(user: str, watermark: int = 0, api: str | None = None) -> list:
+    """Return listens after `watermark`, paging backwards through history.
+
+    ListenBrainz treats max_ts as exclusive. Each next page therefore asks for
+    max_ts = oldest + 1, so listens sharing the page's oldest second are not
+    lost when a page ends in the middle of that second.
+    """
+    api = api or API
     fresh = []
+    seen: set = set()
     max_ts = None
     page = 0
     while True:
@@ -109,7 +116,7 @@ def fetch_listens(user: str) -> None:
         if max_ts:
             params["max_ts"] = max_ts
         url = (
-            f"{API}/user/{urllib.parse.quote(user)}/listens?"
+            f"{api}/user/{urllib.parse.quote(user)}/listens?"
             f"{urllib.parse.urlencode(params)}"
         )
         bound = f" through {ymd(max_ts)}" if max_ts else ""
@@ -124,6 +131,11 @@ def fetch_listens(user: str) -> None:
             if not isinstance(row, dict):
                 continue
             if int(row.get("listened_at") or 0) > watermark:
+                # The overlap page repeats rows; identical rows are one listen.
+                key = json.dumps(row, sort_keys=True)
+                if key in seen:
+                    continue
+                seen.add(key)
                 fresh.append(row)
                 added += 1
         oldest = min(int(row.get("listened_at") or 0) for row in batch)
@@ -133,12 +145,34 @@ def fetch_listens(user: str) -> None:
         )
         if len(batch) < 1000 or oldest <= watermark:
             break
-        max_ts = oldest
+        next_max = oldest + 1
+        if max_ts is not None and next_max >= max_ts:
+            # A whole page sits in one second; paging cannot make progress.
+            log(f"listenbrainz listens page {page} stuck at {ymd(oldest)}, stop")
+            break
+        max_ts = next_max
         time.sleep(1)
+    return fresh
+
+
+def fetch_listens(user: str) -> None:
+    path = DATA / "listenbrainz" / "listens.json"
+    existing = load_list(path)
+    watermark = max((int(row.get("listened_at") or 0) for row in existing), default=0)
+    if existing:
+        log(
+            f"listenbrainz listens incremental, {len(existing)} stored, after {ymd(watermark)}"
+        )
+    else:
+        log("listenbrainz listens full history")
+    fresh = fetch_listen_pages(user, watermark)
     by_key = {}
-    for row in existing + fresh:
-        by_key[listen_key(row)] = row
-    items = [by_key[key] for key in sorted(by_key)]
+    # Best copy first, so an exact text match keeps the preferred row.
+    for row in sorted(existing + fresh, key=keep_rank):
+        by_key.setdefault(listen_key(row), row)
+    items, removed = dedupe_listens(list(by_key.values()))
+    items.sort(key=listen_key)
+    log(f"listenbrainz listens removed {len(removed)} duplicate plays")
     log(f"listenbrainz listens writing {len(items)}")
     dump(path, archive_envelope("listenbrainz.listens", items, user=user))
     log(f"listenbrainz listens ok ({len(items)} listens, +{len(fresh)} new)")
@@ -333,6 +367,106 @@ def fetch_loved(user: str) -> None:
 def artist_mbids_of(meta: dict) -> list[str]:
     mbids = mapping_of(meta).get("artist_mbids") or []
     return [text(m) for m in mbids if text(m)] if isinstance(mbids, list) else []
+
+
+# Live scrobblers and the ListenBrainz Last.fm importer can both record one
+# play, a second or so apart, with different spelling. Only pairs that match
+# by time and recording are merged. Two importer rows in the same second for
+# different tracks are real separate plays and are kept.
+DUPLICATE_WINDOW = 2
+IMPORTER_CLIENT = "ListenBrainz lastfm importer"
+
+
+def meta_of(row: dict) -> dict:
+    meta = row.get("track_metadata")
+    return meta if isinstance(meta, dict) else {}
+
+
+def client_of(row: dict) -> str:
+    info = meta_of(row).get("additional_info")
+    return text(info.get("submission_client")) if isinstance(info, dict) else ""
+
+
+def play_title(meta: dict) -> str:
+    """Track name for matching: lowercase, without bracketed suffixes."""
+    name = text(meta.get("track_name")).lower()
+    name = re.sub(r"[(\[（【][^)\]）】]*[)\]）】]", " ", name)
+    return " ".join(name.split())
+
+
+def same_play(a: dict, b: dict) -> bool:
+    """True when two listens are copies of one play.
+
+    Same recording MBID, or the same track name, within DUPLICATE_WINDOW
+    seconds. Artist text is not compared: the importer spells artists
+    differently across copies (孫燕姿/孙燕姿, Ke$ha/Kesha, Lady A/Lady
+    Antebellum), and a same-second same-title pair in practice is one play.
+    """
+    if abs(int(a.get("listened_at") or 0) - int(b.get("listened_at") or 0)) > (
+        DUPLICATE_WINDOW
+    ):
+        return False
+    meta_a, meta_b = meta_of(a), meta_of(b)
+    recording = listen_recording_mbid(meta_a)
+    if recording and recording == listen_recording_mbid(meta_b):
+        return True
+    title = play_title(meta_a)
+    return bool(title) and title == play_title(meta_b)
+
+
+def keep_rank(row: dict) -> tuple:
+    """Sort key: the copy to keep sorts first.
+
+    Live scrobblers beat importer v2, which beats importer v1, because the
+    live copy has the user's own spelling and timing.
+    """
+    client = client_of(row)
+    if client == IMPORTER_CLIENT:
+        source = 2
+    elif client.startswith(IMPORTER_CLIENT):
+        source = 1
+    else:
+        source = 0
+    return (source, text(row.get("recording_msid")))
+
+
+def dedupe_listens(listens: list) -> tuple[list, list]:
+    """Split listens into (kept, duplicates) by same_play().
+
+    Copies are grouped with union-find, so one play copied three times still
+    collapses to one row. The row kept is the first by keep_rank.
+    """
+    rows = sorted(
+        (r for r in listens if isinstance(r, dict)),
+        key=lambda r: int(r.get("listened_at") or 0),
+    )
+    parent = list(range(len(rows)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i, row in enumerate(rows):
+        start = int(row.get("listened_at") or 0)
+        for j in range(i + 1, len(rows)):
+            if int(rows[j].get("listened_at") or 0) - start > DUPLICATE_WINDOW:
+                break
+            if same_play(row, rows[j]):
+                parent[find(j)] = find(i)
+    clusters: dict = {}
+    for i, row in enumerate(rows):
+        clusters.setdefault(find(i), []).append(row)
+    kept, duplicates = [], []
+    for members in clusters.values():
+        members.sort(key=keep_rank)
+        kept.append(members[0])
+        duplicates.extend(members[1:])
+    kept.sort(
+        key=lambda r: (int(r.get("listened_at") or 0), text(r.get("recording_msid")))
+    )
+    return kept, duplicates
 
 
 def top_rows(listens: list, since: int, limit: int = TOP_LIMIT) -> dict:
@@ -680,6 +814,42 @@ def self_check() -> None:
     compat = lastfm_loved(cover_items[0])
     assert compat["name"] == "Z" and compat["artist"] == {"name": "Z"}, compat
     assert compat["image"] == [] and compat["url"].endswith("/recording/mbid-z")
+
+    def row(at: int, msid: str, artist: str, track: str, client: str, mbid: str = ""):
+        info = {"submission_client": client} if client else {}
+        if mbid:
+            info["recording_mbid"] = mbid
+        return {
+            "listened_at": at,
+            "recording_msid": msid,
+            "track_metadata": {
+                "artist_name": artist,
+                "track_name": track,
+                "additional_info": info,
+            },
+        }
+
+    imp = "ListenBrainz lastfm importer"
+    imp2 = "ListenBrainz lastfm importer v2"
+    copies = [
+        row(1000, "m-imp", "Kesha", "TiK ToK", imp, "r1"),
+        row(1001, "m-live", "Ke$ha", "Tik Tok", "navidrome", "r1"),
+        row(1000, "m-star", "星弟", "释然", imp),
+        row(1000, "m-tree", "朴树", "那些花儿", imp),
+        row(1200, "m-x", "A", "Somebody That I Used to Know", imp2, "g1"),
+        row(1200, "m-y", "A", "Somebody That I Used to Know (feat. Kimbra)", imp2),
+        row(5000, "m-rep1", "B", "Repeat", "navidrome", "r2"),
+        row(5100, "m-rep2", "B", "Repeat", "navidrome", "r2"),
+    ]
+    kept, removed = dedupe_listens(copies)
+    kept_msids = sorted(r["recording_msid"] for r in kept)
+    removed_msids = sorted(r["recording_msid"] for r in removed)
+    assert kept_msids == sorted(
+        ["m-live", "m-star", "m-tree", "m-x", "m-rep1", "m-rep2"]
+    ), kept_msids
+    assert removed_msids == ["m-imp", "m-y"], removed_msids
+    assert dedupe_listens(kept) == (kept, []), "dedupe must be idempotent"
+    assert dedupe_listens([]) == ([], []), "empty input"
     print("self-check ok")
 
 
