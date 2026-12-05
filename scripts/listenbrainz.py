@@ -96,6 +96,33 @@ def listen_key(row: dict) -> tuple:
     )
 
 
+PAGE_ATTEMPTS = 4
+PAGE_WAIT = 30  # seconds between attempts; verification pages can last a while
+
+
+def get_listen_page(url: str) -> dict:
+    """GET one listens page, waiting and retrying when the reply is not JSON.
+
+    HTTP errors such as 404 propagate at once. A reply without a payload is an
+    error too: treating it as an empty page would silently cut history short.
+    """
+    for attempt in range(1, PAGE_ATTEMPTS + 1):
+        try:
+            payload = get_json(url)
+            if isinstance(payload.get("payload"), dict):
+                return payload
+            problem: Exception = ValueError("reply has no payload")
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, ValueError) as exc:
+            problem = exc
+        if attempt == PAGE_ATTEMPTS:
+            raise urllib.error.URLError(f"listens page failed: {problem}")
+        log(f"listenbrainz listens page retry {attempt}/{PAGE_ATTEMPTS - 1}: {problem}")
+        time.sleep(PAGE_WAIT)
+    raise AssertionError("unreachable")
+
+
 def fetch_listen_pages(user: str, watermark: int = 0, api: str | None = None) -> list:
     """Return listens after `watermark`, paging backwards through history.
 
@@ -121,8 +148,8 @@ def fetch_listen_pages(user: str, watermark: int = 0, api: str | None = None) ->
         )
         bound = f" through {ymd(max_ts)}" if max_ts else ""
         log(f"listenbrainz listens page {page}{bound}")
-        payload = get_json(url)
-        batch = (payload.get("payload") or {}).get("listens") or []
+        payload = get_listen_page(url)
+        batch = payload["payload"].get("listens") or []
         if not batch:
             log(f"listenbrainz listens page {page} empty")
             break

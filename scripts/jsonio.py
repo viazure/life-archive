@@ -136,7 +136,23 @@ def _curl_json(url: str, headers: dict) -> dict:
     status = int(status_raw or "0")
     if status >= 400:
         raise http_error(url, status, body)
-    return json.loads(body.decode("utf-8"))
+    return parse_json(body, url)
+
+
+def parse_json(raw: bytes, url: str) -> dict:
+    """Decode a JSON response body.
+
+    An empty body (HTTP 204, e.g. statistics not computed yet) is {}. Anything
+    else that is not JSON, such as a browser-verification page, raises
+    ValueError with the start of the body so the log shows what came back.
+    """
+    if not raw.strip():
+        return {}
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except ValueError:
+        head = " ".join(raw[:120].decode("utf-8", "replace").split())
+        raise ValueError(f"{request_target(url)} returned non-JSON: {head!r}") from None
 
 
 def http_error(url: str, status: int, body: bytes) -> urllib.error.HTTPError:
@@ -172,13 +188,18 @@ def get_json(url: str, headers: dict | None = None) -> dict:
     for attempt in range(4):
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                return parse_json(resp.read(), url)
         except urllib.error.HTTPError as exc:
             error = http_error(url, exc.code, exc.read())
             if not is_retryable(exc.code):
                 raise error from None
             last_error = error
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            ConnectionError,
+            ValueError,
+        ) as exc:
             last_error = exc
         try:
             return _curl_json(url, headers)
@@ -247,6 +268,19 @@ def self_check() -> None:
         raise SystemExit("retry policy: 4xx stop, 429 retries")
     if not is_retryable(503) or not is_retryable(408):
         raise SystemExit("retry policy: 5xx and 408 retry")
+    if parse_json(b'{"a": 1}', "https://x/") != {"a": 1}:
+        raise SystemExit("parse_json should decode JSON")
+    if parse_json(b"  \n", "https://x/") != {}:
+        raise SystemExit("an empty body should parse to {}")
+    try:
+        parse_json(b"<html>Verifying your browser</html>", "https://x/p?api_key=secret")
+    except ValueError as exc:
+        if "Verifying your browser" not in str(exc) or "secret" in str(exc):
+            raise SystemExit(
+                f"non-json error should show the body, not the query: {exc}"
+            )
+    else:
+        raise SystemExit("non-JSON body should raise ValueError")
     print(f"data root: {ROOT}")
     print("self-check ok")
 
